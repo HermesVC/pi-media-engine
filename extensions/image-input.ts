@@ -5,43 +5,46 @@ import {
   mkdirSync,
   readFileSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
 const CONFIG_PATH = path.join(homedir(), ".pi", "agent", "image-input.config.json");
-const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
-const DEFAULT_ENDPOINT_SUFFIX = "/chat/completions"; // placeholder — configurable via /image endpoint
-const DEFAULT_MODEL = "gpt-4o-mini";
+const DEFAULT_BASE_URL = "http://127.0.0.1:8089"; // ngrok or local OCR server
+const ENDPOINT_SUFFIX = "/ocr";                    // static — always /ocr
+const DEFAULT_LANGUAGE = "ru";
 const DEFAULT_SHORTCUT = Key.ctrlShift("O");
+
+// HTTP settings per spec
+const MAX_RETRIES = 2;
+const RETRY_BACKOFF_MIN_MS = 5000;
+const RETRY_BACKOFF_MAX_MS = 10000;
+const READ_TIMEOUT_MS = 300_000; // 5 minutes — ngrok free tier limit
 
 type JsonObject = Record<string, unknown>;
 
 /**
  * image-input.config.json schema.
- * Minimal config: key, base URL, model, and a custom endpoint suffix.
+ * Minimal config: baseUrl (ngrok URL or local), apiKey, language hint.
  */
 type ImageInputConfigFile = {
-  apiKey: string;
   baseUrl: string;
-  endpointSuffix: string;
-  model: string;
+  apiKey: string;
+  language: string;
 };
 
-/** Resolved runtime config (filled with defaults from file). */
+/** Resolved runtime config. */
 type ImageInputConfig = {
   configPath: string;
-  apiKey: string;
   baseUrl: string;
-  endpointSuffix: string;
   fullEndpointUrl: string;
-  model: string;
+  apiKey: string;
+  language: string;
 };
 
 // ---------------------------------------------------------------------------
-// Config helpers (same pattern as voice-input, but minimal)
+// Config helpers
 // ---------------------------------------------------------------------------
 
 function isObject(value: unknown): value is JsonObject {
@@ -57,19 +60,17 @@ function normalizeConfigFile(input: unknown): ImageInputConfigFile {
   const defaults = defaultConfigFile();
   const root = isObject(input) ? input : {};
   return {
+    baseUrl: stringField(root, "baseUrl", defaults.baseUrl).trim(),
     apiKey: stringField(root, "apiKey", defaults.apiKey).trim(),
-    baseUrl: stringField(root, "baseUrl", defaults.baseUrl).trim() || DEFAULT_OPENAI_BASE_URL,
-    endpointSuffix: stringField(root, "endpointSuffix", defaults.endpointSuffix).trim() || DEFAULT_ENDPOINT_SUFFIX,
-    model: stringField(root, "model", defaults.model).trim() || DEFAULT_MODEL,
+    language: stringField(root, "language", defaults.language).trim() || DEFAULT_LANGUAGE,
   };
 }
 
 function defaultConfigFile(): ImageInputConfigFile {
   return {
+    baseUrl: DEFAULT_BASE_URL,
     apiKey: "",
-    baseUrl: DEFAULT_OPENAI_BASE_URL,
-    endpointSuffix: DEFAULT_ENDPOINT_SUFFIX,
-    model: DEFAULT_MODEL,
+    language: DEFAULT_LANGUAGE,
   };
 }
 
@@ -95,19 +96,11 @@ function getConfig(): ImageInputConfig {
   const fileConfig = loadConfigFile();
   return {
     configPath: CONFIG_PATH,
+    baseUrl: fileConfig.baseUrl.trim() || DEFAULT_BASE_URL,
+    fullEndpointUrl: `${fileConfig.baseUrl.replace(/\/+$/, "")}${ENDPOINT_SUFFIX}`,
     apiKey: fileConfig.apiKey.trim(),
-    baseUrl: fileConfig.baseUrl.trim() || DEFAULT_OPENAI_BASE_URL,
-    endpointSuffix: fileConfig.endpointSuffix.trim() || DEFAULT_ENDPOINT_SUFFIX,
-    fullEndpointUrl: `${fileConfig.baseUrl.replace(/\/+$/, "")}${fileConfig.endpointSuffix}`,
-    model: fileConfig.model.trim() || DEFAULT_MODEL,
+    language: fileConfig.language.trim() || DEFAULT_LANGUAGE,
   };
-}
-
-function writeConfigApiKey(apiKey: string) {
-  if (/\r|\n/.test(apiKey)) throw new Error("apiKey must be a single-line value");
-  const config = loadConfigFile();
-  config.apiKey = apiKey.trim();
-  writeConfigFile(config);
 }
 
 function writeConfigBaseUrl(url: string) {
@@ -117,30 +110,41 @@ function writeConfigBaseUrl(url: string) {
   writeConfigFile(config);
 }
 
-function writeConfigEndpointSuffix(suffix: string) {
-  if (/\r|\n/.test(suffix)) throw new Error("endpointSuffix must be a single-line value");
+function writeConfigApiKey(apiKey: string) {
+  if (/\r|\n/.test(apiKey)) throw new Error("apiKey must be a single-line value");
   const config = loadConfigFile();
-  config.endpointSuffix = suffix.trim();
+  config.apiKey = apiKey.trim();
   writeConfigFile(config);
 }
 
-function writeConfigModel(model: string) {
-  if (/\r|\n/.test(model)) throw new Error("model must be a single-line value");
+function writeConfigLanguage(lang: string) {
+  if (/\r|\n/.test(lang)) throw new Error("language must be a single-line value");
   const config = loadConfigFile();
-  config.model = model.trim();
+  config.language = lang.trim() || DEFAULT_LANGUAGE;
   writeConfigFile(config);
 }
 
 // ---------------------------------------------------------------------------
-// getTextFromImage — stub for the actual API call
+// getTextFromImage — actual OCR API call (multipart/form-data)
 // ---------------------------------------------------------------------------
 
 /**
- * Extract text from an image file.
+ * Extract text from an image file by sending it to the OCR endpoint.
  *
- * This is a placeholder implementation. The real request format will be
- * determined later (likely JSON body with base64-encoded image, or
- * multipart/form-data). The endpoint and model are configurable via config.
+ * Request: POST {baseUrl}/ocr
+ *   Content-Type: multipart/form-data
+ *   Body:
+ *     - file: the image binary (field name "file", filename "photo.jpg")
+ *     - language: language hint from config (default "ru")
+ * Headers:
+ *   - ngrok-skip-browser-warning: true  (required for ngrok free tier)
+ * Response: { text: string }
+ *
+ * Retry policy:
+ *   - Retry on HTTP 503 and network errors only
+ *   - Max 2 retries with exponential backoff (5s → 10s)
+ *   - Do NOT retry on 400
+ * Timeout: 300 seconds (ngrok free tier limit)
  *
  * @param imagePath  - absolute path to the image file
  * @param config     - runtime configuration
@@ -150,43 +154,114 @@ export async function getTextFromImage(
   imagePath: string,
   config: ImageInputConfig,
 ): Promise<{ text: string }> {
-  // ── Stub ───────────────────────────────────────────────────────────────
-  // TODO: Replace with actual API call.
-  // Expected format: JSON body (to be confirmed).
-  // Example placeholder:
-  //
-  //   const fs = require("fs");
-  //   const imageBuffer = fs.readFileSync(imagePath);
-  //   const base64Image = imageBuffer.toString("base64");
-  //
-  //   const response = await fetch(config.fullEndpointUrl, {
-  //     method: "POST",
-  //     headers: {
-  //       "Content-Type": "application/json",
-  //       "Authorization": `Bearer ${config.apiKey}`,
-  //     },
-  //     body: JSON.stringify({
-  //       model: config.model,
-  //       messages: [
-  //         {
-  //           role: "user",
-  //           content: [
-  //             { type: "text", text: "Extract all text from this image." },
-  //             { type: "image_url", image_url: { url: `data:image/png;base64,${base64Image}` } },
-  //           ],
-  //         },
-  //       ],
-  //     }),
-  //   });
-  //
-  //   const data = await response.json();
-  //   return { text: data.choices?.[0]?.message?.content ?? "" };
-  // ────────────────────────────────────────────────────────────────────────
+  const imageUrl = config.fullEndpointUrl;
+  const imageBuffer = readFileSync(imagePath);
 
-  // For now, return a stub message so the UX still works.
-  return {
-    text: "[image-input] getTextFromImage is not yet implemented. The endpoint and request format are being configured.",
+  // Build multipart form data
+  const boundary = `----PiMediaEngineFormBoundary${Date.now()}`;
+  const parts: Buffer[] = [];
+
+  // File field
+  parts.push(Buffer.from(`--${boundary}\r\n`));
+  parts.push(Buffer.from('Content-Disposition: form-data; name="file"; filename="photo.jpg"\r\n'));
+  parts.push(Buffer.from("Content-Type: image/jpeg\r\n\r\n"));
+  parts.push(imageBuffer);
+  parts.push(Buffer.from("\r\n"));
+
+  // Language field
+  parts.push(Buffer.from(`--${boundary}\r\n`));
+  parts.push(Buffer.from('Content-Disposition: form-data; name="language"\r\n\r\n'));
+  parts.push(Buffer.from(`${config.language}\r\n`));
+
+  // Closing boundary
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+
+  const body = Buffer.concat(parts);
+  const headers: Record<string, string> = {
+    "Content-Type": `multipart/form-data; boundary=${boundary}`,
+    "ngrok-skip-browser-warning": "true",
   };
+
+  // Add API key if present
+  if (config.apiKey) {
+    headers["Authorization"] = `Bearer ${config.apiKey}`;
+  }
+
+  /**
+   * Single attempt to call the OCR endpoint with retry backoff.
+   */
+  async function callWithRetry(attempt: number): Promise<{ text: string }> {
+    let responseText: string;
+
+    try {
+      const response = await fetch(imageUrl, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      });
+
+      // Don't retry on 400 — client error, won't help to retry
+      if (response.status === 400) {
+        const errorBody = await response.text();
+        throw new Error(`OCR endpoint returned 400: ${errorBody}`);
+      }
+
+      // Retry on 503 (service temporarily unavailable) or connection errors
+      if (!response.ok && (response.status === 503 || response.status === 0)) {
+        if (attempt < MAX_RETRIES) {
+          const backoffMs = Math.min(
+            RETRY_BACKOFF_MIN_MS * Math.pow(2, attempt - 1),
+            RETRY_BACKOFF_MAX_MS,
+          );
+          await sleep(backoffMs);
+          return callWithRetry(attempt + 1);
+        }
+        throw new Error(`OCR request failed after ${attempt} attempts. Status: ${response.status}`);
+      }
+
+      if (!response.ok) {
+        const errorBody = await response.text();
+        throw new Error(`OCR endpoint error ${response.status}: ${errorBody}`);
+      }
+
+      const data = await response.json() as { text?: string };
+      responseText = data.text ?? "";
+    } catch (error) {
+      // Network errors (fetch throws TypeError on connection failures)
+      if (error instanceof TypeError && error.message.includes("fetch")) {
+        if (attempt < MAX_RETRIES) {
+          const backoffMs = Math.min(
+            RETRY_BACKOFF_MIN_MS * Math.pow(2, attempt - 1),
+            RETRY_BACKOFF_MAX_MS,
+          );
+          await sleep(backoffMs);
+          return callWithRetry(attempt + 1);
+        }
+        throw new Error(`OCR network error after ${attempt} attempts. Make sure the OCR server is running.`);
+      }
+
+      // Timeout errors — retry
+      if (error instanceof Error && error.name === "TimeoutError") {
+        if (attempt < MAX_RETRIES) {
+          const backoffMs = Math.min(
+            RETRY_BACKOFF_MIN_MS * Math.pow(2, attempt - 1),
+            RETRY_BACKOFF_MAX_MS,
+          );
+          await sleep(backoffMs);
+          return callWithRetry(attempt + 1);
+        }
+        throw new Error(`OCR timeout after ${READ_TIMEOUT_MS / 1000}s (max retries reached)`);
+      }
+
+      // Other errors — don't retry
+      throw error;
+    }
+
+    return { text: responseText };
+  }
+
+  return callWithRetry(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -218,22 +293,11 @@ function requireInteractiveUi(ctx: ExtensionContext, action: string): boolean {
   return false;
 }
 
-function missingCredentialsMessage(): string {
-  return [
-    "Missing credentials in the image input config.",
-    "Need API key. Run /image key to set it.",
-    `Config file: ${CONFIG_PATH}`,
-    "Run /image config to verify.",
-  ].join("\n");
-}
-
 // ---------------------------------------------------------------------------
-// File picker dialog — reusable across platforms
+// File picker dialog
 // ---------------------------------------------------------------------------
 
 async function pickImageFile(ctx: ExtensionContext): Promise<string | null> {
-  // Use the platform-native file picker through pi's UI.
-  // The result is an absolute path to the selected image file.
   const filePath = await ctx.ui.openFilePicker({
     title: "Select an image",
     filters: [
@@ -271,6 +335,13 @@ async function processImage(ctx: ExtensionContext) {
 
   try {
     const result = await getTextFromImage(filePath, config);
+
+    if (!result.text.trim()) {
+      ctx.ui.setStatus("image-input", undefined);
+      ctx.ui.notify(`No text detected in: ${path.basename(filePath)}`, "info");
+      return;
+    }
+
     const finalText = wrapOcrTranscript(result.text, ctx.ui.getEditorText());
     insertIntoEditor(ctx, finalText);
     ctx.ui.setStatus("image-input", undefined);
@@ -289,18 +360,17 @@ function configSummary(config: ImageInputConfig): string {
   return [
     "Image input config:",
     `- config file: ${config.configPath}${existsSync(config.configPath) ? "" : " (missing; run /image init to create it)"}`,
-    `- apiKey: ${config.apiKey ? "set" : "missing"}`,
     `- baseUrl: ${config.baseUrl}`,
-    `- endpointSuffix: ${config.endpointSuffix}`,
     `- fullEndpointUrl: ${config.fullEndpointUrl}`,
-    `- model: ${config.model}`,
+    `- apiKey: ${config.apiKey ? "set" : "missing"}`,
+    `- language: ${config.language}`,
+    "",
     "- Commands:",
     "  /image pick     — open file picker and process image",
     "  /image config   — show current configuration",
     "  /image key      — set or replace the API key",
-    "  /image url      — update base URL",
-    "  /image endpoint — set custom endpoint suffix (e.g. /v1/chat/completions)",
-    "  /image model    — set model name",
+    "  /image url      — update base URL (ngrok or local)",
+    "  /image language — set language hint (default: ru)",
     "  /image init     — create/update config file",
     "  /image help     — show this help",
   ].join("\n");
@@ -310,16 +380,25 @@ function setupHelp(config = getConfig()): string {
   return [
     "pi Media Engine (OCR) setup:",
     `- Current endpoint: ${config.fullEndpointUrl}`,
-    `- Model: ${config.model}`,
+    `- Language hint: ${config.language}`,
     `- Config file: ${config.configPath}`,
-    "- To create/update the JSON config file, run: /image init",
+    "",
+    "- Requirements:",
+    "  - Ollama running (D:\\Ollama\\app\\ollama.exe serve)",
+    "  - ngrok tunnel or local server on the configured baseUrl",
+    "  - Gemma 3 4B model loaded in Ollama",
+    "",
+    "- To create/update config, run: /image init",
+    "- To set the base URL (ngrok), run: /image url <url>",
     "- To set the API key, run: /image key",
-    "- To change the base URL, run: /image url <url>",
-    "- To set a custom endpoint suffix, run: /image endpoint <suffix>",
-    "- To change the model, run: /image model <model-name>",
+    "- To set language hint, run: /image language <code>",
     "- To process an image, run: /image pick (or use shortcut)",
     "- Output: raw OCR text wrapped with an OCR caveat",
   ].join("\n");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +423,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── Command: /image ────────────────────────────────────────────────────
   pi.registerCommand("image", {
-    description: "Image OCR: pick | config | key | url | endpoint | model | init | help",
+    description: "Image OCR: pick | config | key | url | language | init | help",
     handler: async (args, ctx) => {
       const input = (args || "pick").trim();
       const action = (input.split(/\s+/, 1)[0] || "pick").toLowerCase();
@@ -368,7 +447,7 @@ export default function (pi: ExtensionAPI) {
               ctx.ui.notify(`Run /image key in interactive pi, or edit ${CONFIG_PATH}.`, "error");
               return;
             }
-            const placeholder = "Paste your API key";
+            const placeholder = "Paste your API key (optional)";
             apiKey = (await ctx.ui.input("API key", placeholder))?.trim() ?? "";
           }
           if (!apiKey) {
@@ -392,27 +471,15 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
-        if (action === "endpoint") {
-          const suffix = rest.trim();
-          if (!suffix) {
-            const current = getConfig().endpointSuffix;
-            ctx.ui.notify(`Current endpoint suffix: ${current}\nTo update, run: /image endpoint <suffix>`, "info");
+        if (action === "language") {
+          const lang = rest.trim();
+          if (!lang) {
+            const current = getConfig().language;
+            ctx.ui.notify(`Current language: ${current}\nTo update, run: /image language <code>`, "info");
             return;
           }
-          writeConfigEndpointSuffix(suffix);
-          ctx.ui.notify(`Endpoint suffix updated to: ${suffix}\nRun /image config to verify.`, "info");
-          return;
-        }
-
-        if (action === "model") {
-          const model = rest.trim();
-          if (!model) {
-            const current = getConfig().model;
-            ctx.ui.notify(`Current model: ${current}\nTo update, run: /image model <model-name>`, "info");
-            return;
-          }
-          writeConfigModel(model);
-          ctx.ui.notify(`Model updated to: ${model}\nRun /image config to verify.`, "info");
+          writeConfigLanguage(lang);
+          ctx.ui.notify(`Language hint updated to: ${lang}\nRun /image config to verify.`, "info");
           return;
         }
 
@@ -428,7 +495,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
-        ctx.ui.notify("Usage: /image pick | config | key | url | endpoint | model | init | help", "error");
+        ctx.ui.notify("Usage: /image pick | config | key | url | language | init | help", "error");
       } catch (error) {
         ctx.ui.setStatus("image-input", undefined);
         ctx.ui.notify(`Image command error: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -439,20 +506,20 @@ export default function (pi: ExtensionAPI) {
   // ── Session start notification ─────────────────────────────────────────
   pi.on("session_start", (_event, ctx) => {
     const currentConfig = getConfig();
-    if (currentConfig.apiKey) {
+    if (currentConfig.baseUrl === DEFAULT_BASE_URL) {
       ctx.ui.notify(
-        `Image input loaded: ${startupConfig.shortcut} picks & processes images. Endpoint: ${currentConfig.fullEndpointUrl}`,
-        "info",
+        [
+          `Image input loaded: ${startupConfig.shortcut} picks & processes images.`,
+          "Default baseUrl is set. Run /image url to configure your ngrok URL or local server.",
+          `Config file: ${currentConfig.configPath}`,
+        ].join("\n"),
+        "warning",
       );
       return;
     }
     ctx.ui.notify(
-      [
-        `Image input loaded: ${startupConfig.shortcut} picks & processes images.`,
-        "API key is missing. Run /image key to set it.",
-        `Config file: ${currentConfig.configPath}`,
-      ].join("\n"),
-      "warning",
+      `Image input loaded: ${startupConfig.shortcut} picks & processes images. Endpoint: ${currentConfig.fullEndpointUrl}`,
+      "info",
     );
   });
 }
