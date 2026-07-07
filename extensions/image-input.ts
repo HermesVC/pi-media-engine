@@ -1,13 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   readFileSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, platform, tmpdir } from "node:os";
 import path from "node:path";
 
 const CONFIG_PATH = path.join(homedir(), ".pi", "agent", "image-input.config.json");
@@ -15,6 +18,8 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:8089"; // ngrok or local OCR server
 const ENDPOINT_SUFFIX = "/ocr";                    // static — always /ocr
 const DEFAULT_LANGUAGE = "ru";
 const DEFAULT_SHORTCUT = Key.ctrlShift("O");
+const CLIPBOARD_SHORTCUT = Key.ctrlShift("V");
+const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
 // HTTP settings per spec
 const MAX_RETRIES = 2;
@@ -41,6 +46,7 @@ type ImageInputConfig = {
   fullEndpointUrl: string;
   apiKey: string;
   language: string;
+  shortcut: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -100,6 +106,7 @@ function getConfig(): ImageInputConfig {
     fullEndpointUrl: `${fileConfig.baseUrl.replace(/\/+$/, "")}${ENDPOINT_SUFFIX}`,
     apiKey: fileConfig.apiKey.trim(),
     language: fileConfig.language.trim() || DEFAULT_LANGUAGE,
+    shortcut: DEFAULT_SHORTCUT,
   };
 }
 
@@ -297,33 +304,212 @@ function requireInteractiveUi(ctx: ExtensionContext, action: string): boolean {
 // File picker dialog
 // ---------------------------------------------------------------------------
 
-async function pickImageFile(ctx: ExtensionContext): Promise<string | null> {
-  const filePath = await ctx.ui.openFilePicker({
-    title: "Select an image",
-    filters: [
-      { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"] },
-      { name: "All files", extensions: ["*"] },
-    ],
+function normalizePickedPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim().replace(/^["']|["']$/g, "");
+  return trimmed || null;
+}
+
+function openWindowsImageFilePicker(): string | null {
+  const filter = "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif|All files (*.*)|*.*";
+  const script = [
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "$dialog = New-Object System.Windows.Forms.OpenFileDialog",
+    "$dialog.Title = 'Select an image'",
+    `$dialog.Filter = '${filter}'`,
+    "$dialog.Multiselect = $false",
+    "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {",
+    "  [Console]::Out.Write($dialog.FileName)",
+    "}",
+  ].join("; ");
+
+  const result = spawnSync("powershell", ["-STA", "-NoProfile", "-Command", script], {
+    encoding: "utf8",
+    timeout: 120_000,
   });
-  return filePath ?? null;
+
+  if (result.error) return null;
+  return normalizePickedPath(result.stdout ?? "");
+}
+
+function openMacImageFilePicker(): string | null {
+  const script = 'POSIX path of (choose file with prompt "Select an image")';
+  const result = spawnSync("osascript", ["-e", script], {
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+
+  if (result.status !== 0) return null;
+  return normalizePickedPath(result.stdout ?? "");
+}
+
+function openLinuxImageFilePicker(): string | null {
+  const filter = `Images | ${IMAGE_EXTENSIONS.map((ext) => `*.${ext}`).join(" ")}`;
+  const commands: Array<{ command: string; args: string[] }> = [
+    { command: "zenity", args: ["--file-selection", "--title=Select an image", `--file-filter=${filter}`] },
+    { command: "kdialog", args: ["--getopenfilename", homedir(), "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)"] },
+  ];
+
+  for (const { command, args } of commands) {
+    const result = spawnSync(command, args, { encoding: "utf8", timeout: 120_000 });
+    if (result.status === 0) {
+      const picked = normalizePickedPath(result.stdout ?? "");
+      if (picked) return picked;
+    }
+  }
+
+  return null;
+}
+
+function openNativeImageFilePicker(): string | null {
+  const os = platform();
+  if (os === "win32") return openWindowsImageFilePicker();
+  if (os === "darwin") return openMacImageFilePicker();
+  if (os === "linux") return openLinuxImageFilePicker();
+  return null;
+}
+
+async function pickImageFile(ctx: ExtensionContext, providedPath = ""): Promise<string | null> {
+  const directPath = normalizePickedPath(providedPath);
+  if (directPath) return directPath;
+
+  const nativePath = openNativeImageFilePicker();
+  if (nativePath) return nativePath;
+
+  const manualPath = await ctx.ui.input(
+    "Image path",
+    "Enter full path to an image file (native file picker unavailable)",
+  );
+  return normalizePickedPath(manualPath ?? "");
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard image capture
+// ---------------------------------------------------------------------------
+
+type TempClipboardImage = {
+  filePath: string;
+  cleanup: () => void;
+};
+
+function createTempClipboardImagePath(ext = "png"): string {
+  return path.join(tmpdir(), `pi-media-engine-clip-${randomUUID()}.${ext}`);
+}
+
+function readWindowsClipboardImage(tmpFile: string): boolean {
+  const quotedPath = tmpFile.replaceAll("'", "''");
+  const script = [
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    `$path = '${quotedPath}'`,
+    "$img = [System.Windows.Forms.Clipboard]::GetImage()",
+    "if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
+  ].join("; ");
+
+  const result = spawnSync("powershell", ["-STA", "-NoProfile", "-Command", script], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+
+  if (result.status !== 0) return false;
+  if ((result.stdout ?? "").trim() !== "ok") return false;
+  return existsSync(tmpFile) && statSync(tmpFile).size > 0;
+}
+
+function readMacClipboardImage(tmpFile: string): boolean {
+  const pngpaste = spawnSync("pngpaste", [tmpFile], { encoding: "utf8", timeout: 10_000 });
+  if (pngpaste.status === 0 && existsSync(tmpFile) && statSync(tmpFile).size > 0) {
+    return true;
+  }
+
+  const quotedPath = tmpFile.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const script = [
+    'ObjC.import("AppKit");',
+    "var pasteboard = $.NSPasteboard.generalPasteboard;",
+    "var classes = $.NSArray.arrayWithObject($.NSImage);",
+    "var images = pasteboard.readObjectsForClassesOptions(classes, null);",
+    "if (images.count === 0) { $.exit(1); }",
+    "var image = images.objectAtIndex(0);",
+    "var tiff = image.TIFFRepresentation;",
+    "var bitmap = $.NSBitmapImageRep.imageRepWithData(tiff);",
+    "var png = bitmap.representationUsingTypeProperties($($.NSBitmapImageFileTypePNG), $({}));",
+    `png.writeToFileAtomically($("${quotedPath}"), true);`,
+  ].join(" ");
+
+  const result = spawnSync("osascript", ["-l", "JavaScript", "-e", script], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+
+  return result.status === 0 && existsSync(tmpFile) && statSync(tmpFile).size > 0;
+}
+
+function readLinuxClipboardImage(tmpFile: string): boolean {
+  const mimeTypes = ["image/png", "image/jpeg", "image/webp"];
+  for (const mimeType of mimeTypes) {
+    const wlPaste = spawnSync("wl-paste", ["-t", mimeType], { encoding: "buffer", timeout: 5_000, maxBuffer: 50 * 1024 * 1024 });
+    if (wlPaste.status === 0 && wlPaste.stdout.length > 0) {
+      writeFileSync(tmpFile, wlPaste.stdout);
+      return true;
+    }
+
+    const xclip = spawnSync("xclip", ["-selection", "clipboard", "-t", mimeType, "-o"], {
+      encoding: "buffer",
+      timeout: 5_000,
+      maxBuffer: 50 * 1024 * 1024,
+    });
+    if (xclip.status === 0 && xclip.stdout.length > 0) {
+      writeFileSync(tmpFile, xclip.stdout);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function readClipboardImageToTempFile(): TempClipboardImage | null {
+  const tmpFile = createTempClipboardImagePath();
+  const os = platform();
+  let ok = false;
+
+  if (os === "win32") {
+    ok = readWindowsClipboardImage(tmpFile);
+  } else if (os === "darwin") {
+    ok = readMacClipboardImage(tmpFile);
+  } else if (os === "linux") {
+    ok = readLinuxClipboardImage(tmpFile);
+    if (!ok) {
+      ok = readWindowsClipboardImage(tmpFile);
+    }
+  }
+
+  if (!ok) {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      // Ignore cleanup errors.
+    }
+    return null;
+  }
+
+  return {
+    filePath: tmpFile,
+    cleanup: () => {
+      try {
+        unlinkSync(tmpFile);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Main handler — pick image and transcribe
 // ---------------------------------------------------------------------------
 
-async function processImage(ctx: ExtensionContext) {
-  if (!requireInteractiveUi(ctx, "processing")) return;
+async function processImageFile(ctx: ExtensionContext, filePath: string) {
   const config = getConfig();
 
-  // Pick file
-  const filePath = await pickImageFile(ctx);
-  if (!filePath) {
-    ctx.ui.notify("No image selected.", "warning");
-    return;
-  }
-
-  // Validate file exists and is readable
   try {
     statSync(filePath);
   } catch {
@@ -352,6 +538,37 @@ async function processImage(ctx: ExtensionContext) {
   }
 }
 
+async function processImage(ctx: ExtensionContext, providedPath = "") {
+  if (!requireInteractiveUi(ctx, "processing")) return;
+
+  const filePath = await pickImageFile(ctx, providedPath);
+  if (!filePath) {
+    ctx.ui.notify("No image selected.", "warning");
+    return;
+  }
+
+  await processImageFile(ctx, filePath);
+}
+
+async function processClipboardImage(ctx: ExtensionContext) {
+  if (!requireInteractiveUi(ctx, "clipboard paste")) return;
+
+  const clipboardImage = readClipboardImageToTempFile();
+  if (!clipboardImage) {
+    ctx.ui.notify(
+      "No image in clipboard. Copy a screenshot or image first (Win+Shift+S, Snipping Tool, browser image, etc.).",
+      "warning",
+    );
+    return;
+  }
+
+  try {
+    await processImageFile(ctx, clipboardImage.filePath);
+  } finally {
+    clipboardImage.cleanup();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Commands & help
 // ---------------------------------------------------------------------------
@@ -366,8 +583,9 @@ function configSummary(config: ImageInputConfig): string {
     `- language: ${config.language}`,
     "",
     "- Commands:",
-    "  /image pick     — open file picker and process image",
-    "  /image config   — show current configuration",
+    "  /image pick [path]  — open file picker (or use path) and process image",
+    "  /image paste        — OCR image from clipboard",
+    "  /image config       — show current configuration",
     "  /image key      — set or replace the API key",
     "  /image url      — update base URL (ngrok or local)",
     "  /image language — set language hint (default: ru)",
@@ -392,7 +610,8 @@ function setupHelp(config = getConfig()): string {
     "- To set the base URL (ngrok), run: /image url <url>",
     "- To set the API key, run: /image key",
     "- To set language hint, run: /image language <code>",
-    "- To process an image, run: /image pick (or use shortcut)",
+    "- To process an image, run: /image pick or /image paste",
+    `- Shortcuts: ${DEFAULT_SHORTCUT} pick file, ${CLIPBOARD_SHORTCUT} paste from clipboard`,
     "- Output: raw OCR text wrapped with an OCR caveat",
   ].join("\n");
 }
@@ -421,9 +640,21 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerShortcut(CLIPBOARD_SHORTCUT, {
+    description: "Paste clipboard image and extract text via OCR",
+    handler: async (ctx) => {
+      try {
+        await processClipboardImage(ctx);
+      } catch (error) {
+        ctx.ui.setStatus("image-input", undefined);
+        ctx.ui.notify(`Image input error: ${error instanceof Error ? error.message : String(error)}`, "error");
+      }
+    },
+  });
+
   // ── Command: /image ────────────────────────────────────────────────────
   pi.registerCommand("image", {
-    description: "Image OCR: pick | config | key | url | language | init | help",
+    description: "Image OCR: pick | paste | config | key | url | language | init | help",
     handler: async (args, ctx) => {
       const input = (args || "pick").trim();
       const action = (input.split(/\s+/, 1)[0] || "pick").toLowerCase();
@@ -431,7 +662,12 @@ export default function (pi: ExtensionAPI) {
 
       try {
         if (action === "pick") {
-          await processImage(ctx);
+          await processImage(ctx, rest);
+          return;
+        }
+
+        if (action === "paste" || action === "clipboard" || action === "clip") {
+          await processClipboardImage(ctx);
           return;
         }
 
@@ -495,7 +731,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
-        ctx.ui.notify("Usage: /image pick | config | key | url | language | init | help", "error");
+        ctx.ui.notify("Usage: /image pick | paste | config | key | url | language | init | help", "error");
       } catch (error) {
         ctx.ui.setStatus("image-input", undefined);
         ctx.ui.notify(`Image command error: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -509,7 +745,7 @@ export default function (pi: ExtensionAPI) {
     if (currentConfig.baseUrl === DEFAULT_BASE_URL) {
       ctx.ui.notify(
         [
-          `Image input loaded: ${startupConfig.shortcut} picks & processes images.`,
+          `Image input loaded: ${startupConfig.shortcut} picks files, ${CLIPBOARD_SHORTCUT} pastes from clipboard.`,
           "Default baseUrl is set. Run /image url to configure your ngrok URL or local server.",
           `Config file: ${currentConfig.configPath}`,
         ].join("\n"),
