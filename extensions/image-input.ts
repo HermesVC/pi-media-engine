@@ -17,8 +17,8 @@ const CONFIG_PATH = path.join(homedir(), ".pi", "agent", "image-input.config.jso
 const DEFAULT_BASE_URL = "http://127.0.0.1:8089"; // ngrok or local OCR server
 const ENDPOINT_SUFFIX = "/ocr";                    // static — always /ocr
 const DEFAULT_LANGUAGE = "ru";
-const DEFAULT_SHORTCUT = Key.f10;
-const CLIPBOARD_SHORTCUT = Key.ctrlShift("V");
+const DEFAULT_SHORTCUT = Key.f9;
+const CLIPBOARD_SHORTCUT = Key.f10;
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
 // HTTP settings per spec
@@ -627,8 +627,8 @@ function sleep(ms: number): Promise<void> {
 export default function (pi: ExtensionAPI) {
   const startupConfig = getConfig();
 
-  // ── Shortcut: F10 — pick & process image ───────────────────────────────
-  pi.registerShortcut(startupConfig.shortcut as ReturnType<typeof Key.f10>, {
+  // ── Shortcut: F9 — pick & process image ────────────────────────────────
+  pi.registerShortcut(startupConfig.shortcut as ReturnType<typeof Key.f9>, {
     description: "Pick an image and extract text via OCR",
     handler: async (ctx) => {
       try {
